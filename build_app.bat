@@ -47,7 +47,7 @@ if %ERRORLEVEL% NEQ 0 (
 echo.
 echo [*] Build Succeeded!
 echo [*] Copying standalone binary to workspace root...
-copy /Y "%~dp0target\release\dayz_imageset_editor.exe" "%~dp0..\dayz_imageset_editor.exe"
+copy /Y "%~dp0target\release\dayz_imageset_editor.exe" "%USERPROFILE%\Desktop\ImageSet Manager.exe"
 
 echo.
 echo =======================================================

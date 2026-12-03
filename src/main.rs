@@ -908,28 +908,39 @@ impl ImagesetEditorApp {
         None
     }
 
-    // ฟังก์ชันสร้างหรือดึง GUID สำหรับโปรเจกต์
+    // แปลงพาธไฟล์จริง (เช่น P:\MyMod\assets\gui\imagesets\a.edds) เป็น DayZ PBO path อัตโนมัติ
+    fn derive_dayz_pbo_path(path: &Path) -> Option<String> {
+        let edds_path = path.with_extension("edds");
+        let norm = edds_path.to_string_lossy().replace('\\', "/");
+        let lower = norm.to_lowercase();
+
+        // กรณีอยู่บนไดรฟ์ P:\ ให้ตัด "p:/" ออกเลย จะได้พาธ PBO ที่ตรง 100%
+        if lower.starts_with("p:/") {
+            return Some(norm[3..].to_string());
+        }
+
+        // กรณีอยู่นอกไดรฟ์ P:\ (เช่น E:/Github/MyMod/assets/gui/...) ให้หาโฟลเดอร์ root ของ Mod
+        let parts: Vec<&str> = norm.split('/').collect();
+        for (idx, part) in parts.iter().enumerate() {
+            let p_low = part.to_lowercase();
+            if (p_low == "assets" || p_low == "gui") && idx >= 1 {
+                return Some(parts[idx - 1..].join("/"));
+            }
+        }
+        None
+    }
+
+    // ฟังก์ชันสร้างหรือดึง GUID สำหรับไฟล์ .edds.meta (ไม่ไปแก้ texture_path_1x ใน .imageset)
     fn get_or_generate_guid(&mut self) -> String {
         let re_guid = Regex::new(r#"^\{([A-Fa-f0-9]{16})\}"#).unwrap();
         if let Some(caps) = re_guid.captures(&self.imageset.texture_path_1x) {
             return caps.get(1).map_or("", |m| m.as_str()).to_string();
         }
 
-        // สุ่ม 64-bit Hex GUID 16 หลัก
+        // สุ่ม 64-bit Hex GUID 16 หลักสำหรับ .meta
         use std::time::{SystemTime, UNIX_EPOCH};
         let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let new_guid = format!("{:016X}", (seed ^ 0x534691EE0479871C) as u64);
-        
-        // ผูก GUID ใหม่เข้ากับ path ทันที
-        let clean_path = self.imageset.texture_path_1x.trim_start_matches('{');
-        let clean_path = if let Some(idx) = clean_path.find('}') {
-            &clean_path[idx + 1..]
-        } else {
-            clean_path
-        };
-        self.imageset.texture_path_1x = format!("{{{}}}{}", new_guid, clean_path);
-        self.update_code();
-        new_guid
+        format!("{:016X}", (seed ^ 0x534691EE0479871C) as u64)
     }
 
     // ส่งออกและแปลงภาพเป็น .edds พร้อมสร้างไฟล์ .meta อัตโนมัติ
@@ -976,8 +987,15 @@ impl ImagesetEditorApp {
             return Err(format!("png2edds conversion failed: {}", err_msg));
         }
 
-        // 4. สร้างเนื้อหาไฟล์ .edds.meta
-        let clean_path = self.imageset.texture_path_1x.replace(&format!("{{{}}}", guid), "");
+        // 4. อัปเดต texture_path_1x ให้ตรงกับพาธ PBO จริงที่ผู้ใช้บันทึก .edds (รูปแบบ DayZ มาตรฐาน ไม่มี {GUID})
+        if let Some(pbo_path) = Self::derive_dayz_pbo_path(output_edds_path) {
+            self.imageset.texture_path_1x = pbo_path;
+            self.update_code();
+        }
+
+        // สร้างเนื้อหาไฟล์ .edds.meta
+        let re_guid_strip = Regex::new(r#"^\{[A-Fa-f0-9]{16}\}"#).unwrap();
+        let clean_path = re_guid_strip.replace(&self.imageset.texture_path_1x, "").to_string();
         let virtual_res_path = if clean_path.trim().is_empty() {
             format!("Gui/imagesets/{}", edds_filename)
         } else {
@@ -1032,9 +1050,9 @@ impl ImagesetEditorApp {
                     if self.imageset.name == "dayz_gui" || self.imageset.name == "MyMod_Icons" {
                         self.imageset.name = name.clone();
                         
-                        // ตรวจสอบว่ามี .edds.meta หรือไม่ เพื่อนำ GUID มาใส่ใน path
-                        if let Some((guid, v_path)) = self.find_meta_guid_and_path(path) {
-                            self.imageset.texture_path_1x = format!("{{{}}}{}", guid, v_path);
+                        // แปลงเป็นพาธ PBO จริงของ DayZ อัตโนมัติ (เช่น DayZStory_LampAssets/assets/gui/imagesets/solar_set.edds)
+                        if let Some(pbo_path) = Self::derive_dayz_pbo_path(path) {
+                            self.imageset.texture_path_1x = pbo_path;
                         } else {
                             self.imageset.texture_path_1x = format!("Gui/imagesets/{}.edds", name);
                         }
