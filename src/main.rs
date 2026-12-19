@@ -383,6 +383,84 @@ impl Default for ImagesetEditorApp {
     }
 }
 
+
+/// รวม PNG sprite หลายชิ้นเป็น atlas ผืนเดียว แบบ uniform grid (ช่องสี่เหลี่ยมจัตุรัสขนาดเท่ากันทุกช่อง = ด้านที่ใหญ่สุด)
+/// และ atlas เป็น power-of-two ทั้ง 2 ด้าน (เลือกจำนวนคอลัมน์ที่กินพื้นที่น้อยสุด)
+/// คืนค่า: (atlas, sprite defs, จำนวนคอลัมน์, cell px)
+pub fn pack_png_sprites_into_atlas(
+    sprites: &[(String, image::RgbaImage)],
+) -> Result<(image::RgbaImage, Vec<ImageDef>, u32, u32), String> {
+    if sprites.is_empty() {
+        return Err("No sprites to pack".to_string());
+    }
+
+    // cell = ด้านที่ใหญ่สุดของทุก sprite
+    let mut cell: u32 = 1;
+    for (_, img) in sprites {
+        cell = cell.max(img.width().max(img.height()));
+    }
+
+    // หาจำนวนคอลัมน์ที่ทำให้ atlas มีพื้นที่น้อยสุด
+    let n = sprites.len() as u32;
+    let mut best_cols = 1u32;
+    let mut best_area: u64 = u64::MAX;
+    let mut best_w = 0u32;
+    let mut best_h = 0u32;
+    for cols in 1..=n {
+        let rows = (n + cols - 1) / cols;
+        let aw = (cols * cell).next_power_of_two();
+        let ah = (rows * cell).next_power_of_two();
+        let area = (aw as u64) * (ah as u64);
+        let better = area < best_area || (area == best_area && aw.max(ah) < best_w.max(best_h));
+        if better {
+            best_area = area;
+            best_cols = cols;
+            best_w = aw;
+            best_h = ah;
+        }
+    }
+    if best_w > 8192 || best_h > 8192 {
+        return Err(format!(
+            "Atlas too large ({}x{}) for {} sprites @ cell {}px - reduce the number of PNGs",
+            best_w, best_h, sprites.len(), cell
+        ));
+    }
+
+    // ประกอบ atlas (เรียง grid ซ้าย->ขวา, บน->ล่าง; sprite เล็กกว่า cell จัดกึ่งกลางช่อง)
+    let mut atlas = image::RgbaImage::new(best_w, best_h);
+    let mut defs: Vec<ImageDef> = Vec::with_capacity(sprites.len());
+    let mut used_names: HashSet<String> = HashSet::new();
+    for (i, (stem, img)) in sprites.iter().enumerate() {
+        let col = i as u32 % best_cols;
+        let row = i as u32 / best_cols;
+        let sx = col * cell + (cell - img.width()) / 2;
+        let sy = row * cell + (cell - img.height()) / 2;
+        image::imageops::overlay(&mut atlas, img, sx as i64, sy as i64);
+
+        let mut name = stem.clone();
+        if name.trim().is_empty() {
+            name = format!("sprite_{}", i + 1);
+        }
+        let base_name = name.clone();
+        let mut k = 2;
+        while used_names.contains(&name) {
+            name = format!("{}_{}", base_name, k);
+            k += 1;
+        }
+        used_names.insert(name.clone());
+
+        defs.push(ImageDef {
+            id: sanitize_ident(&name),
+            name,
+            pos: (sx as i32, sy as i32),
+            size: (img.width(), img.height()),
+            flags: "0".to_string(),
+            group: None,
+        });
+    }
+
+    Ok((atlas, defs, best_cols, cell))
+}
 impl ImagesetEditorApp {
     fn save_undo_state(&mut self) {
         if self.undo_stack.last() != Some(&self.imageset) {
@@ -1145,6 +1223,72 @@ impl ImagesetEditorApp {
             }
         }
     }
+
+    // 📥 Import PNG Sprites: เลือก PNG หลายไฟล์ (แยกชิ้น) -> pack เป็น atlas 1 แผ่น (uniform grid, power-of-two)
+    //    แล้วสร้าง ImageDef ให้ทุกไฟล์ (Name = ชื่อไฟล์, Pos = ตำแหน่งใน atlas, Size = ขนาด PNG, Flags = 0)
+    fn import_png_sprites(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+
+        // 1) โหลด PNG ทุกไฟล์เป็น RGBA8
+        let mut sprites: Vec<(String, image::RgbaImage)> = Vec::new();
+        for p in paths {
+            match image::open(p) {
+                Ok(img) => {
+                    let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                    sprites.push((stem, img.to_rgba8()));
+                }
+                Err(e) => {
+                    self.status_msg = format!("Failed to open {}: {}", p.display(), e);
+                    return;
+                }
+            }
+        }
+        if sprites.is_empty() {
+            return;
+        }
+
+        let (atlas, new_defs, best_cols, cell) = match pack_png_sprites_into_atlas(&sprites) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status_msg = msg;
+                return;
+            }
+        };
+        let (best_w, best_h) = (atlas.width(), atlas.height());
+
+        // อัปเดต state: imageset (sprites/ref_size) + texture ที่แสดงบน canvas
+        self.save_undo_state();
+        self.imageset.images = new_defs;
+        self.imageset.ref_size = (best_w, best_h);
+
+        let size = [best_w as usize, best_h as usize];
+        let color_image = {
+            let pixels = atlas.as_flat_samples();
+            egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice())
+        };
+        self.texture_handle = Some(ctx.load_texture(
+            "packed_atlas",
+            color_image,
+            egui::TextureOptions::LINEAR,
+        ));
+        self.loaded_rgba_image = Some(atlas);
+        self.loaded_texture_path = None;
+
+        self.selected_index = if !self.imageset.images.is_empty() { Some(0) } else { None };
+        self.selected_indices.clear();
+        if let Some(idx) = self.selected_index {
+            self.selected_indices.insert(idx);
+        }
+
+        self.status_msg = format!(
+            "📥 Packed {} PNG sprites into {}x{} atlas ({} cols, cell {}px) - edit ImageSet Name, then Save .imageset / Export EDDS",
+            sprites.len(), best_w, best_h, best_cols, cell
+        );
+        self.update_code();
+    }
+
 }
 
 impl eframe::App for ImagesetEditorApp {
@@ -1289,6 +1433,25 @@ impl eframe::App for ImagesetEditorApp {
                             .pick_file()
                         {
                             self.import_imageset_from_path(ctx, &path);
+                        }
+                    }
+
+                    // 📥 Import PNG Sprites -> pack เป็น atlas ผืนเดียว + สร้าง imageset พร้อมใช้ (uniform grid, power-of-two)
+                    let png_pack_btn = egui::Button::new(
+                        egui::RichText::new("📥 Import PNG Sprites (pack)").size(13.5).color(egui::Color32::WHITE)
+                    ).fill(egui::Color32::from_rgb(37, 99, 235));
+
+                    if ui.add(png_pack_btn)
+                        .on_hover_text("Select multiple PNG sprites -> packs them into one atlas texture (uniform grid, power-of-two) and creates a sprite for each file")
+                        .clicked()
+                    {
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("PNG Images (*.png)", &["png"])
+                            .pick_files()
+                        {
+                            if !paths.is_empty() {
+                                self.import_png_sprites(ctx, &paths);
+                            }
                         }
                     }
 
@@ -2533,4 +2696,72 @@ fn main() {
         native_options,
         Box::new(|_cc| Box::new(ImagesetEditorApp::default())),
     );
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_img(w: u32, h: u32, color: [u8; 4]) -> image::RgbaImage {
+        image::RgbaImage::from_pixel(w, h, image::Rgba(color))
+    }
+
+    #[test]
+    fn pack_uniform_grid_pow2_and_centered() {
+        // 5 sprites 8x8 -> cell=8, atlas 16x32 (2 cols x 3 rows), pow2
+        let sprites: Vec<(String, image::RgbaImage)> = (0..5)
+            .map(|i| (format!("s{}", i), make_img(8, 8, [255, 0, 0, 255])))
+            .collect();
+        let (atlas, defs, cols, cell) = pack_png_sprites_into_atlas(&sprites).unwrap();
+        assert_eq!(cell, 8);
+        assert_eq!(cols, 2);
+        assert_eq!(atlas.width(), 16);
+        assert_eq!(atlas.height(), 32);
+        assert_eq!(defs.len(), 5);
+        assert_eq!(defs[0].pos, (0, 0));
+        assert_eq!(defs[1].pos, (8, 0));
+        assert_eq!(defs[2].pos, (0, 8));
+        // sprite pixels copied into atlas
+        assert_eq!(atlas.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        // empty cell (last row right cell) stays transparent
+        assert_eq!(atlas.get_pixel(15, 31).0[3], 0);
+        // names from stems
+        assert_eq!(defs[4].name, "s4");
+    }
+
+    #[test]
+    fn pack_mixed_sizes_centers_smaller_sprites() {
+        let sprites = vec![
+            ("big".to_string(), make_img(20, 20, [0, 255, 0, 255])),
+            ("small".to_string(), make_img(10, 10, [0, 0, 255, 255])),
+        ];
+        let (atlas, defs, _cols, cell) = pack_png_sprites_into_atlas(&sprites).unwrap();
+        assert_eq!(cell, 20);
+        // small (10x10) centered inside its 20x20 cell
+        let (sx, sy) = defs[1].pos;
+        assert_eq!(sx % 20, 5);
+        assert_eq!(sy % 20, 5);
+        assert_eq!(defs[1].size, (10, 10));
+        assert!(atlas.width().is_power_of_two() && atlas.height().is_power_of_two());
+        assert_eq!(atlas.get_pixel(sx as u32, sy as u32).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn pack_duplicate_names_deduped() {
+        let sprites = vec![
+            ("icon".to_string(), make_img(4, 4, [1, 2, 3, 255])),
+            ("icon".to_string(), make_img(4, 4, [1, 2, 3, 255])),
+            ("icon".to_string(), make_img(4, 4, [1, 2, 3, 255])),
+        ];
+        let (_, defs, _, _) = pack_png_sprites_into_atlas(&sprites).unwrap();
+        assert_eq!(defs[0].name, "icon");
+        assert_eq!(defs[1].name, "icon_2");
+        assert_eq!(defs[2].name, "icon_3");
+    }
+
+    #[test]
+    fn pack_empty_errors() {
+        assert!(pack_png_sprites_into_atlas(&[]).is_err());
+    }
 }

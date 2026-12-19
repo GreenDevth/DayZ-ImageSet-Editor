@@ -73,6 +73,14 @@ In DayZ modding, defining custom UI icons and sprites via Bohemia Interactive's 
 - Click **`Import .imageset`** to open any DayZ imageset file (e.g. `dayz_gui.imageset` or custom mod files).
 - The editor parses all `ImageSetDefClass` and `ImageSetGroupClass` items and locates the corresponding texture.
 
+### 2.5 Import PNG Sprites (Pack into one atlas)
+- Click **`📥 Import PNG Sprites (pack)`** and select several separate PNG icons.
+- The editor packs them into **one atlas** (uniform grid: every cell is a square of the largest icon side),
+  snapshots the atlas size to **power-of-two** (choosing the column count that uses the least area),
+  and creates one `ImageSetDefClass` per PNG (`Name` = file stem, `Pos`/`Size` = actual icon rect in the atlas).
+- The packed atlas becomes the loaded texture, so you can continue with **`Save .imageset`** and **`Export EDDS + .meta`** as usual.
+- Sprites whose PNG is smaller than the cell are centered inside the cell.
+
 ### 3. Canvas Controls & Hotkeys
 | Action | Shortcut / Control |
 |---|---|
