@@ -1224,17 +1224,28 @@ impl ImagesetEditorApp {
         }
     }
 
-    // 📥 Import PNG Sprites: เลือก PNG หลายไฟล์ (แยกชิ้น) -> pack เป็น atlas 1 แผ่น (uniform grid, power-of-two)
+    // 📥 Import PNG Sprites: เลือก PNG/EDDS หลายไฟล์ (แยกชิ้น) -> pack เป็น atlas 1 แผ่น (uniform grid, power-of-two)
     //    แล้วสร้าง ImageDef ให้ทุกไฟล์ (Name = ชื่อไฟล์, Pos = ตำแหน่งใน atlas, Size = ขนาด PNG, Flags = 0)
     fn import_png_sprites(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
 
-        // 1) โหลด PNG ทุกไฟล์เป็น RGBA8
+        // 1) โหลดทุกไฟล์เป็น RGBA8 (PNG ตรงๆ / EDDS -> แปลงเป็น PNG ด้วย edds2png ก่อน)
         let mut sprites: Vec<(String, image::RgbaImage)> = Vec::new();
         for p in paths {
-            match image::open(p) {
+            let source_path: PathBuf = if p.extension().unwrap_or_default().to_string_lossy().to_lowercase() == "edds" {
+                match self.convert_edds_to_png(p) {
+                    Some(png) => png,
+                    None => {
+                        self.status_msg = format!("Failed to convert EDDS: {}", p.display());
+                        return;
+                    }
+                }
+            } else {
+                p.clone()
+            };
+            match image::open(&source_path) {
                 Ok(img) => {
                     let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
                     sprites.push((stem, img.to_rgba8()));
@@ -1283,7 +1294,7 @@ impl ImagesetEditorApp {
         }
 
         self.status_msg = format!(
-            "📥 Packed {} PNG sprites into {}x{} atlas ({} cols, cell {}px) - edit ImageSet Name, then Save .imageset / Export EDDS",
+            "📥 Packed {} sprites into {}x{} atlas ({} cols, cell {}px) - edit ImageSet Name, then Save .imageset / Export EDDS",
             sprites.len(), best_w, best_h, best_cols, cell
         );
         self.update_code();
@@ -1442,11 +1453,11 @@ impl eframe::App for ImagesetEditorApp {
                     ).fill(egui::Color32::from_rgb(37, 99, 235));
 
                     if ui.add(png_pack_btn)
-                        .on_hover_text("Select multiple PNG sprites -> packs them into one atlas texture (uniform grid, power-of-two) and creates a sprite for each file")
+                        .on_hover_text("Select multiple PNG / EDDS sprites -> packs them into one atlas texture (uniform grid, power-of-two) and creates a sprite for each file")
                         .clicked()
                     {
                         if let Some(paths) = rfd::FileDialog::new()
-                            .add_filter("PNG Images (*.png)", &["png"])
+                            .add_filter("Sprite Images (*.png, *.edds)", &["png", "edds"])
                             .pick_files()
                         {
                             if !paths.is_empty() {
