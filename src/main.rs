@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ImageDef {
     pub id: String,
     pub name: String,
@@ -19,6 +19,27 @@ pub struct ImageDef {
     pub size: (u32, u32),
     pub flags: String, // e.g. "0", "ISVerticalTile", "ISHorizontalTile", "3"
     pub group: Option<String>,
+    /// Bitmap ที่ถูก "place" ลง canvas (PNG/EDDS ที่ import) — None = sprite กรอบเปล่าที่อ้างพิกเซลจาก atlas ที่ load ไว้
+    /// ไม่ถูก serialize ลง .imageset — ใช้ composite ตอน Export EDDS
+    pub image: Option<std::sync::Arc<image::RgbaImage>>,
+}
+
+// เทียบ pointer ของ bitmap (ไม่เทียบพิกเซลทั้งหมด) เพื่อให้ undo_stack.last() != imageset เร็วและถูกต้อง
+impl PartialEq for ImageDef {
+    fn eq(&self, other: &Self) -> bool {
+        let img_eq = match (&self.image, &other.image) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.id == other.id
+            && self.name == other.name
+            && self.pos == other.pos
+            && self.size == other.size
+            && self.flags == other.flags
+            && self.group == other.group
+            && img_eq
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +177,7 @@ pub fn parse_imageset(content: &str) -> ImageSet {
                 size,
                 flags,
                 group: Some(group_name.clone()),
+                image: None,
             });
         }
     }
@@ -205,6 +227,7 @@ pub fn parse_imageset(content: &str) -> ImageSet {
             size,
             flags,
             group: None,
+            image: None,
         });
     }
 
@@ -322,6 +345,8 @@ struct ImagesetEditorApp {
     texture_handle: Option<egui::TextureHandle>,
     loaded_texture_path: Option<PathBuf>,
     loaded_rgba_image: Option<image::RgbaImage>,
+    // GPU texture cache ของ bitmap ที่ place ลง canvas — key = pointer ของ Arc<RgbaImage>
+    sprite_textures: std::collections::HashMap<usize, egui::TextureHandle>,
     
     // Canvas pan & zoom
     pan: egui::Vec2,
@@ -364,6 +389,7 @@ impl Default for ImagesetEditorApp {
             texture_handle: None,
             loaded_texture_path: None,
             loaded_rgba_image: None,
+            sprite_textures: std::collections::HashMap::new(),
             pan: egui::vec2(60.0, 60.0),
             zoom: 0.65,
             tool_mode: ToolMode::DrawEdit,
@@ -384,83 +410,6 @@ impl Default for ImagesetEditorApp {
 }
 
 
-/// รวม PNG sprite หลายชิ้นเป็น atlas ผืนเดียว แบบ uniform grid (ช่องสี่เหลี่ยมจัตุรัสขนาดเท่ากันทุกช่อง = ด้านที่ใหญ่สุด)
-/// และ atlas เป็น power-of-two ทั้ง 2 ด้าน (เลือกจำนวนคอลัมน์ที่กินพื้นที่น้อยสุด)
-/// คืนค่า: (atlas, sprite defs, จำนวนคอลัมน์, cell px)
-pub fn pack_png_sprites_into_atlas(
-    sprites: &[(String, image::RgbaImage)],
-) -> Result<(image::RgbaImage, Vec<ImageDef>, u32, u32), String> {
-    if sprites.is_empty() {
-        return Err("No sprites to pack".to_string());
-    }
-
-    // cell = ด้านที่ใหญ่สุดของทุก sprite
-    let mut cell: u32 = 1;
-    for (_, img) in sprites {
-        cell = cell.max(img.width().max(img.height()));
-    }
-
-    // หาจำนวนคอลัมน์ที่ทำให้ atlas มีพื้นที่น้อยสุด
-    let n = sprites.len() as u32;
-    let mut best_cols = 1u32;
-    let mut best_area: u64 = u64::MAX;
-    let mut best_w = 0u32;
-    let mut best_h = 0u32;
-    for cols in 1..=n {
-        let rows = (n + cols - 1) / cols;
-        let aw = (cols * cell).next_power_of_two();
-        let ah = (rows * cell).next_power_of_two();
-        let area = (aw as u64) * (ah as u64);
-        let better = area < best_area || (area == best_area && aw.max(ah) < best_w.max(best_h));
-        if better {
-            best_area = area;
-            best_cols = cols;
-            best_w = aw;
-            best_h = ah;
-        }
-    }
-    if best_w > 8192 || best_h > 8192 {
-        return Err(format!(
-            "Atlas too large ({}x{}) for {} sprites @ cell {}px - reduce the number of PNGs",
-            best_w, best_h, sprites.len(), cell
-        ));
-    }
-
-    // ประกอบ atlas (เรียง grid ซ้าย->ขวา, บน->ล่าง; sprite เล็กกว่า cell จัดกึ่งกลางช่อง)
-    let mut atlas = image::RgbaImage::new(best_w, best_h);
-    let mut defs: Vec<ImageDef> = Vec::with_capacity(sprites.len());
-    let mut used_names: HashSet<String> = HashSet::new();
-    for (i, (stem, img)) in sprites.iter().enumerate() {
-        let col = i as u32 % best_cols;
-        let row = i as u32 / best_cols;
-        let sx = col * cell + (cell - img.width()) / 2;
-        let sy = row * cell + (cell - img.height()) / 2;
-        image::imageops::overlay(&mut atlas, img, sx as i64, sy as i64);
-
-        let mut name = stem.clone();
-        if name.trim().is_empty() {
-            name = format!("sprite_{}", i + 1);
-        }
-        let base_name = name.clone();
-        let mut k = 2;
-        while used_names.contains(&name) {
-            name = format!("{}_{}", base_name, k);
-            k += 1;
-        }
-        used_names.insert(name.clone());
-
-        defs.push(ImageDef {
-            id: sanitize_ident(&name),
-            name,
-            pos: (sx as i32, sy as i32),
-            size: (img.width(), img.height()),
-            flags: "0".to_string(),
-            group: None,
-        });
-    }
-
-    Ok((atlas, defs, best_cols, cell))
-}
 impl ImagesetEditorApp {
     fn save_undo_state(&mut self) {
         if self.undo_stack.last() != Some(&self.imageset) {
@@ -522,6 +471,7 @@ impl ImagesetEditorApp {
         self.texture_handle = None;
         self.loaded_texture_path = None;
         self.loaded_rgba_image = None;
+        self.sprite_textures.clear();
         self.is_drawing = false;
         self.draw_start = None;
         self.drag_moving_index = None;
@@ -535,6 +485,21 @@ impl ImagesetEditorApp {
 
     fn update_code(&mut self) {
         self.code_cache = generate_imageset(&self.imageset);
+    }
+
+    // สร้าง/ดึง egui texture ของ bitmap ที่ place ไว้ (cache by pointer ของ Arc)
+    fn ensure_sprite_texture(&mut self, ctx: &egui::Context, img: &std::sync::Arc<image::RgbaImage>) -> egui::TextureId {
+        let key = std::sync::Arc::as_ptr(img) as usize;
+        if let Some(tex) = self.sprite_textures.get(&key) {
+            return tex.id();
+        }
+        let size = [img.width() as usize, img.height() as usize];
+        let pixels = img.as_flat_samples();
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
+        let tex = ctx.load_texture(format!("placed_{}", key), color_image, egui::TextureOptions::LINEAR);
+        let id = tex.id();
+        self.sprite_textures.insert(key, tex);
+        id
     }
 
     fn snap(&self, val: f32) -> f32 {
@@ -658,6 +623,7 @@ impl ImagesetEditorApp {
                     size: orig.size,
                     flags: orig.flags,
                     group: orig.group,
+                    image: orig.image.clone(),
                 };
 
                 self.imageset.images.push(new_sp);
@@ -708,6 +674,7 @@ impl ImagesetEditorApp {
                 size: sp.size,
                 flags: sp.flags,
                 group: sp.group,
+                image: sp.image.clone(),
             };
             self.imageset.images.push(new_sp);
             let new_idx = self.imageset.images.len() - 1;
@@ -909,6 +876,7 @@ impl ImagesetEditorApp {
                     size: (bw, bh),
                     flags: "0".to_string(),
                     group: None,
+                    image: None,
                 });
                 added += 1;
             }
@@ -1021,6 +989,31 @@ impl ImagesetEditorApp {
         format!("{:016X}", (seed ^ 0x534691EE0479871C) as u64)
     }
 
+    // Composite บรรดา placed bitmap (sp.image) ลงผืน atlas ขนาด RefSize ตาม Pos/Size ของแต่ละ sprite
+    // (ภาพถูกย่อ/ขยายตาม Size ที่ผู้ใช้ลากกำหนด) — base = loaded_rgba_image ถ้าขนาดตรง RefSize
+    fn composite_placed_atlas(&self) -> Option<image::RgbaImage> {
+        let has_placed = self.imageset.images.iter().any(|sp| sp.image.is_some());
+        if !has_placed {
+            return None;
+        }
+        let (rw, rh) = (self.imageset.ref_size.0.max(1), self.imageset.ref_size.1.max(1));
+        let mut atlas = match &self.loaded_rgba_image {
+            Some(base) if base.width() == rw && base.height() == rh => base.clone(),
+            _ => image::RgbaImage::new(rw, rh),
+        };
+        for sp in &self.imageset.images {
+            let Some(im) = &sp.image else { continue; };
+            let (tw, th) = (sp.size.0.max(1), sp.size.1.max(1));
+            let scaled = if im.width() == tw && im.height() == th {
+                (**im).clone()
+            } else {
+                image::imageops::resize(im.as_ref(), tw, th, image::imageops::FilterType::Triangle)
+            };
+            image::imageops::overlay(&mut atlas, &scaled, sp.pos.0 as i64, sp.pos.1 as i64);
+        }
+        Some(atlas)
+    }
+
     // ส่งออกและแปลงภาพเป็น .edds พร้อมสร้างไฟล์ .meta อัตโนมัติ
     fn export_edds_and_meta(&mut self, output_edds_path: &Path) -> Result<String, String> {
         let guid = self.get_or_generate_guid();
@@ -1030,7 +1023,10 @@ impl ImagesetEditorApp {
 
         // 1. เตรียมภาพ PNG ชั่วคราวที่จะนำไปแปลงเป็น EDDS
         let temp_png_path = parent_dir.join(format!("__temp_export_{}.png", stem));
-        let png_to_convert = if let Some(ref img) = self.loaded_rgba_image {
+        let png_to_convert = if let Some(composed) = self.composite_placed_atlas() {
+            composed.save(&temp_png_path).map_err(|e| format!("Failed to save temp PNG: {}", e))?;
+            temp_png_path.clone()
+        } else if let Some(ref img) = self.loaded_rgba_image {
             img.save(&temp_png_path).map_err(|e| format!("Failed to save temp PNG: {}", e))?;
             temp_png_path.clone()
         } else if let Some(ref path) = self.loaded_texture_path {
@@ -1224,15 +1220,16 @@ impl ImagesetEditorApp {
         }
     }
 
-    // 📥 Import PNG Sprites: เลือก PNG/EDDS หลายไฟล์ (แยกชิ้น) -> pack เป็น atlas 1 แผ่น (uniform grid, power-of-two)
-    //    แล้วสร้าง ImageDef ให้ทุกไฟล์ (Name = ชื่อไฟล์, Pos = ตำแหน่งใน atlas, Size = ขนาด PNG, Flags = 0)
-    fn import_png_sprites(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+    // 📥 Place Images: import ไฟล์ PNG/EDDS แต่ละไฟล์แล้ว "วาง" ลง canvas เป็น sprite ที่มี bitmap ติด
+    //    (Pos/Size = ตำแหน่ง/ขนาดบน canvas ที่ลากย้าย-ย่อขยายได้) — ต่อยอดจาก sprites เดิม ไม่ลบของเก่า
+    //    Export EDDS จะ composite ทุก bitmap ตาม Pos/Size เป็น atlas ให้อัตโนมัติ
+    fn place_images(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
 
         // 1) โหลดทุกไฟล์เป็น RGBA8 (PNG ตรงๆ / EDDS -> แปลงเป็น PNG ด้วย edds2png ก่อน)
-        let mut sprites: Vec<(String, image::RgbaImage)> = Vec::new();
+        let mut loaded: Vec<(String, image::RgbaImage)> = Vec::new();
         for p in paths {
             let source_path: PathBuf = if p.extension().unwrap_or_default().to_string_lossy().to_lowercase() == "edds" {
                 match self.convert_edds_to_png(p) {
@@ -1248,7 +1245,7 @@ impl ImagesetEditorApp {
             match image::open(&source_path) {
                 Ok(img) => {
                     let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                    sprites.push((stem, img.to_rgba8()));
+                    loaded.push((stem, img.to_rgba8()));
                 }
                 Err(e) => {
                     self.status_msg = format!("Failed to open {}: {}", p.display(), e);
@@ -1256,46 +1253,85 @@ impl ImagesetEditorApp {
                 }
             }
         }
-        if sprites.is_empty() {
+        if loaded.is_empty() {
             return;
         }
 
-        let (atlas, new_defs, best_cols, cell) = match pack_png_sprites_into_atlas(&sprites) {
-            Ok(v) => v,
-            Err(msg) => {
-                self.status_msg = msg;
-                return;
-            }
-        };
-        let (best_w, best_h) = (atlas.width(), atlas.height());
-
-        // อัปเดต state: imageset (sprites/ref_size) + texture ที่แสดงบน canvas
         self.save_undo_state();
-        self.imageset.images = new_defs;
-        self.imageset.ref_size = (best_w, best_h);
-
-        let size = [best_w as usize, best_h as usize];
-        let color_image = {
-            let pixels = atlas.as_flat_samples();
-            egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice())
-        };
-        self.texture_handle = Some(ctx.load_texture(
-            "packed_atlas",
-            color_image,
-            egui::TextureOptions::LINEAR,
-        ));
-        self.loaded_rgba_image = Some(atlas);
-        self.loaded_texture_path = None;
-
-        self.selected_index = if !self.imageset.images.is_empty() { Some(0) } else { None };
+        let mut placed = 0usize;
+        let mut last_idx = None;
         self.selected_indices.clear();
-        if let Some(idx) = self.selected_index {
-            self.selected_indices.insert(idx);
+
+        // 2) หาตำแหน่งว่างถัดไปบน canvas (ไม่ทับ sprite เดิม) แล้ว push ImageDef ที่มี bitmap
+        let (mut cursor_x, mut cursor_y) = (0i32, 0i32);
+        for sp in &self.imageset.images {
+            let bottom = sp.pos.1 + sp.size.1 as i32;
+            if bottom >= cursor_y {
+                cursor_y = (bottom + 8).max(0);
+            }
+        }
+        for (stem, img) in loaded {
+            let (w, h) = (img.width().max(1), img.height().max(1));
+            let mut name = if stem.trim().is_empty() { "image".to_string() } else { stem };
+            let base = name.clone();
+            let mut k = 2;
+            while self.imageset.images.iter().any(|s| s.name == name) {
+                name = format!("{}_{}", base, k);
+                k += 1;
+            }
+            let ref_w = self.imageset.ref_size.0.max(64) as i32;
+            // เลื่อนหาตำแหน่งที่ไม่ชนกล่องเดิม
+            loop {
+                let (x0, y0, x1, y1) = (cursor_x, cursor_y, cursor_x + w as i32, cursor_y + h as i32);
+                let collide = self.imageset.images.iter().any(|s| {
+                    let sx0 = s.pos.0;
+                    let sy0 = s.pos.1;
+                    let sx1 = sx0 + s.size.0 as i32;
+                    let sy1 = sy0 + s.size.1 as i32;
+                    x0 < sx1 && x1 > sx0 && y0 < sy1 && y1 > sy0
+                });
+                if !collide {
+                    break;
+                }
+                cursor_x += 8;
+                if cursor_x + w as i32 > ref_w {
+                    cursor_x = 0;
+                    cursor_y += h as i32 + 8;
+                }
+            }
+            let pos = (cursor_x, cursor_y);
+            self.imageset.images.push(ImageDef {
+                id: sanitize_ident(&name),
+                name,
+                pos,
+                size: (w, h),
+                flags: "0".to_string(),
+                group: None,
+                image: Some(std::sync::Arc::new(img)),
+            });
+            last_idx = Some(self.imageset.images.len() - 1);
+            placed += 1;
+            cursor_x += w as i32 + 8;
+            if cursor_x >= ref_w {
+                cursor_x = 0;
+                cursor_y += h as i32 + 8;
+            }
         }
 
+        // 3) เลือก sprite ที่ place ล่าสุด (texture จะถูกสร้างใน update() ตาม cache)
+        if let Some(idx) = last_idx {
+            self.selected_index = Some(idx);
+            self.selected_indices.insert(idx);
+        }
+        let _ = ctx;
+        let (rw, rh) = (self.imageset.ref_size.0 as i32, self.imageset.ref_size.1 as i32);
+        let out_of_bounds = self.imageset.images.iter().any(|s| {
+            s.image.is_some() && (s.pos.0 < 0 || s.pos.1 < 0 || s.pos.0 + s.size.0 as i32 > rw || s.pos.1 + s.size.1 as i32 > rh)
+        });
         self.status_msg = format!(
-            "📥 Packed {} sprites into {}x{} atlas ({} cols, cell {}px) - edit ImageSet Name, then Save .imageset / Export EDDS",
-            sprites.len(), best_w, best_h, best_cols, cell
+            "📥 Placed {} image(s) on canvas - drag to move, drag corner handles to resize, then Save .imageset / Export EDDS{}",
+            placed,
+            if out_of_bounds { "  [warn] some images are outside RefSize - enlarge RefSize or drag them inside" } else { "" }
         );
         self.update_code();
     }
@@ -1316,18 +1352,34 @@ impl eframe::App for ImagesetEditorApp {
         );
         ctx.set_style(style);
 
+        // Purge texture cache ของ placed image ที่ถูกลบ/undo ออกไปแล้ว (กัน pointer ซ้ำ)
+        if !self.sprite_textures.is_empty() {
+            let live: HashSet<usize> = self
+                .imageset
+                .images
+                .iter()
+                .filter_map(|sp| sp.image.as_ref().map(|im| std::sync::Arc::as_ptr(im) as usize))
+                .collect();
+            self.sprite_textures.retain(|k, _| live.contains(k));
+        }
+
         // รองรับการลากไฟล์มาวางในหน้าต่างโปรแกรม (Drag & Drop Files)
         let dropped_files = ctx.input().raw.dropped_files.clone();
         if !dropped_files.is_empty() {
+            let mut image_paths: Vec<PathBuf> = Vec::new();
             for dropped in dropped_files {
                 if let Some(path) = dropped.path {
                     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
                     if ext == "imageset" || ext == "txt" {
                         self.import_imageset_from_path(ctx, &path);
                     } else if ["edds", "png", "tga", "jpg", "jpeg", "webp", "bmp"].contains(&ext.as_str()) {
-                        self.load_texture_from_file(ctx, &path);
+                        image_paths.push(path);
                     }
                 }
+            }
+            // ไฟล์ภาพที่ลากเข้ามา = place ลง canvas (ย้าย/ย่อได้) ไม่ใช่แทนที่ atlas ทั้งแผ่น
+            if !image_paths.is_empty() {
+                self.place_images(ctx, &image_paths);
             }
         }
 
@@ -1447,13 +1499,13 @@ impl eframe::App for ImagesetEditorApp {
                         }
                     }
 
-                    // 📥 Import PNG Sprites -> pack เป็น atlas ผืนเดียว + สร้าง imageset พร้อมใช้ (uniform grid, power-of-two)
-                    let png_pack_btn = egui::Button::new(
-                        egui::RichText::new("📥 Import PNG Sprites (pack)").size(13.5).color(egui::Color32::WHITE)
+                    // 📥 Place Images: import PNG/EDDS แล้ววางลง canvas เป็น sprite (ย้าย/ย่อได้)
+                    let place_btn = egui::Button::new(
+                        egui::RichText::new("📥 Place Images (PNG/EDDS)").size(13.5).color(egui::Color32::WHITE)
                     ).fill(egui::Color32::from_rgb(37, 99, 235));
 
-                    if ui.add(png_pack_btn)
-                        .on_hover_text("Select multiple PNG / EDDS sprites -> packs them into one atlas texture (uniform grid, power-of-two) and creates a sprite for each file")
+                    if ui.add(place_btn)
+                        .on_hover_text("Select PNG / EDDS images -> each one is placed on the canvas as a movable, resizable sprite (like Photoshop layers). Export EDDS composites them into one atlas.")
                         .clicked()
                     {
                         if let Some(paths) = rfd::FileDialog::new()
@@ -1461,7 +1513,7 @@ impl eframe::App for ImagesetEditorApp {
                             .pick_files()
                         {
                             if !paths.is_empty() {
-                                self.import_png_sprites(ctx, &paths);
+                                self.place_images(ctx, &paths);
                             }
                         }
                     }
@@ -1527,7 +1579,7 @@ impl eframe::App for ImagesetEditorApp {
                     // ด้านขวาสุดแสดง Version ของ Application และสถานะ
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("v0.2.0")
+                            egui::RichText::new("v0.3.0")
                                 .strong()
                                 .size(12.5)
                                 .color(egui::Color32::from_rgb(245, 158, 11))
@@ -1668,6 +1720,7 @@ impl eframe::App for ImagesetEditorApp {
                                 size: (64, 64),
                                 flags: "0".to_string(),
                                 group: None,
+                                image: None,
                             });
                             let new_idx = self.imageset.images.len() - 1;
                             self.selected_index = Some(new_idx);
@@ -2272,6 +2325,31 @@ impl eframe::App for ImagesetEditorApp {
                     );
                 }
 
+                // 2.5 Draw placed bitmap images (PNG/EDDS ที่ import เข้ามา) ตาม Pos/Size ของ sprite
+                {
+                    let placed_list: Vec<(usize, std::sync::Arc<image::RgbaImage>)> = self
+                        .imageset
+                        .images
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, sp)| sp.image.as_ref().map(|im| (i, im.clone())))
+                        .collect();
+                    for (_i, im) in placed_list {
+                        let tex_id = self.ensure_sprite_texture(ctx, &im);
+                        let sp = &self.imageset.images[_i];
+                        let r = egui::Rect::from_min_max(
+                            to_screen(sp.pos.0 as f32, sp.pos.1 as f32),
+                            to_screen((sp.pos.0 + sp.size.0 as i32) as f32, (sp.pos.1 + sp.size.1 as i32) as f32),
+                        );
+                        painter.image(
+                            tex_id,
+                            r,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                }
+
                 // 3. Draw Grid Lines on texture
                 if self.snap_grid && self.grid_size >= 4 {
                     let gs_world = self.grid_size as f32;
@@ -2537,6 +2615,7 @@ impl eframe::App for ImagesetEditorApp {
                                     size: (w, h),
                                     flags: "0".to_string(),
                                     group: None,
+                                    image: None,
                                 });
                                 let new_idx = self.imageset.images.len() - 1;
                                 self.selected_index = Some(new_idx);
@@ -2718,61 +2797,68 @@ mod tests {
         image::RgbaImage::from_pixel(w, h, image::Rgba(color))
     }
 
+    fn placed_app(ref_size: (u32, u32), sprites: Vec<ImageDef>) -> ImagesetEditorApp {
+        let mut app = ImagesetEditorApp::default();
+        app.imageset.ref_size = ref_size;
+        app.imageset.images = sprites;
+        app
+    }
+
+    fn sprite(name: &str, pos: (i32, i32), size: (u32, u32), img: image::RgbaImage) -> ImageDef {
+        ImageDef {
+            id: sanitize_ident(name),
+            name: name.to_string(),
+            pos,
+            size,
+            flags: "0".to_string(),
+            group: None,
+            image: Some(std::sync::Arc::new(img)),
+        }
+    }
+
     #[test]
-    fn pack_uniform_grid_pow2_and_centered() {
-        // 5 sprites 8x8 -> cell=8, atlas 16x32 (2 cols x 3 rows), pow2
-        let sprites: Vec<(String, image::RgbaImage)> = (0..5)
-            .map(|i| (format!("s{}", i), make_img(8, 8, [255, 0, 0, 255])))
-            .collect();
-        let (atlas, defs, cols, cell) = pack_png_sprites_into_atlas(&sprites).unwrap();
-        assert_eq!(cell, 8);
-        assert_eq!(cols, 2);
-        assert_eq!(atlas.width(), 16);
-        assert_eq!(atlas.height(), 32);
-        assert_eq!(defs.len(), 5);
-        assert_eq!(defs[0].pos, (0, 0));
-        assert_eq!(defs[1].pos, (8, 0));
-        assert_eq!(defs[2].pos, (0, 8));
-        // sprite pixels copied into atlas
+    fn composite_overlays_placed_images_at_pos() {
+        let app = placed_app(
+            (32, 32),
+            vec![
+                sprite("a", (0, 0), (8, 8), make_img(8, 8, [255, 0, 0, 255])),
+                sprite("b", (16, 16), (8, 8), make_img(8, 8, [0, 0, 255, 255])),
+            ],
+        );
+        let atlas = app.composite_placed_atlas().unwrap();
+        assert_eq!((atlas.width(), atlas.height()), (32, 32));
         assert_eq!(atlas.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        // empty cell (last row right cell) stays transparent
-        assert_eq!(atlas.get_pixel(15, 31).0[3], 0);
-        // names from stems
-        assert_eq!(defs[4].name, "s4");
+        assert_eq!(atlas.get_pixel(16, 16).0, [0, 0, 255, 255]);
+        assert_eq!(atlas.get_pixel(24, 24).0[3], 0);
     }
 
     #[test]
-    fn pack_mixed_sizes_centers_smaller_sprites() {
-        let sprites = vec![
-            ("big".to_string(), make_img(20, 20, [0, 255, 0, 255])),
-            ("small".to_string(), make_img(10, 10, [0, 0, 255, 255])),
-        ];
-        let (atlas, defs, _cols, cell) = pack_png_sprites_into_atlas(&sprites).unwrap();
-        assert_eq!(cell, 20);
-        // small (10x10) centered inside its 20x20 cell
-        let (sx, sy) = defs[1].pos;
-        assert_eq!(sx % 20, 5);
-        assert_eq!(sy % 20, 5);
-        assert_eq!(defs[1].size, (10, 10));
-        assert!(atlas.width().is_power_of_two() && atlas.height().is_power_of_two());
-        assert_eq!(atlas.get_pixel(sx as u32, sy as u32).0, [0, 0, 255, 255]);
+    fn composite_scales_image_to_sprite_size() {
+        // sprite box 16x16 but source bitmap is 4x4 -> must be resized to fill box
+        let app = placed_app(
+            (32, 32),
+            vec![sprite("a", (4, 4), (16, 16), make_img(4, 4, [0, 255, 0, 255]))],
+        );
+        let atlas = app.composite_placed_atlas().unwrap();
+        assert_eq!(atlas.get_pixel(4, 4).0, [0, 255, 0, 255]);
+        assert_eq!(atlas.get_pixel(19, 19).0, [0, 255, 0, 255]);
+        assert_eq!(atlas.get_pixel(20, 20).0[3], 0);
     }
 
     #[test]
-    fn pack_duplicate_names_deduped() {
-        let sprites = vec![
-            ("icon".to_string(), make_img(4, 4, [1, 2, 3, 255])),
-            ("icon".to_string(), make_img(4, 4, [1, 2, 3, 255])),
-            ("icon".to_string(), make_img(4, 4, [1, 2, 3, 255])),
-        ];
-        let (_, defs, _, _) = pack_png_sprites_into_atlas(&sprites).unwrap();
-        assert_eq!(defs[0].name, "icon");
-        assert_eq!(defs[1].name, "icon_2");
-        assert_eq!(defs[2].name, "icon_3");
+    fn composite_none_when_no_placed_images() {
+        let app = ImagesetEditorApp::default();
+        assert!(app.composite_placed_atlas().is_none());
     }
 
     #[test]
-    fn pack_empty_errors() {
-        assert!(pack_png_sprites_into_atlas(&[]).is_err());
+    fn imagedef_equality_ignores_identical_bitmap_copies_only_by_ptr() {
+        let base = make_img(4, 4, [1, 2, 3, 255]);
+        let sp = sprite("a", (0, 0), (4, 4), base.clone());
+        let clone_arc = ImageDef { image: sp.image.clone(), ..sp.clone() };
+        assert_eq!(sp, clone_arc);
+        // same pixels but a different Arc allocation -> treated as different (ptr compare)
+        let other = sprite("a", (0, 0), (4, 4), base);
+        assert_ne!(sp, other);
     }
 }

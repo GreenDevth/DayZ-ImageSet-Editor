@@ -73,13 +73,15 @@ In DayZ modding, defining custom UI icons and sprites via Bohemia Interactive's 
 - Click **`Import .imageset`** to open any DayZ imageset file (e.g. `dayz_gui.imageset` or custom mod files).
 - The editor parses all `ImageSetDefClass` and `ImageSetGroupClass` items and locates the corresponding texture.
 
-### 2.5 Import PNG Sprites (Pack into one atlas)
-- Click **`📥 Import PNG Sprites (pack)`** and select several separate PNG or EDDS icons (`.edds` is auto-converted with the embedded `edds2png`).
-- The editor packs them into **one atlas** (uniform grid: every cell is a square of the largest icon side),
-  snapshots the atlas size to **power-of-two** (choosing the column count that uses the least area),
-  and creates one `ImageSetDefClass` per PNG (`Name` = file stem, `Pos`/`Size` = actual icon rect in the atlas).
-- The packed atlas becomes the loaded texture, so you can continue with **`Save .imageset`** and **`Export EDDS + .meta`** as usual.
-- Sprites whose PNG is smaller than the cell are centered inside the cell.
+### 2.5 Place Images (PNG / EDDS on the canvas)
+- Click **`📥 Place Images (PNG/EDDS)`** (or just drag & drop PNG/EDDS files into the window) — every file is loaded as a bitmap
+  (`.edds` is auto-converted with the embedded `edds2png`) and **placed on the canvas as a movable sprite** at its native size.
+- Each placed image becomes one `ImageSetDefClass` (`Name` = file stem, deduped with `_2`, `_3`, ...; `Pos`/`Size` = where and how big it is drawn).
+- Move it by dragging it (snap grid applies), resize it by dragging the 4 corner handles — the bitmap is stretched to fit the box.
+- Images are placed **on top of whatever is already in the workspace** (existing sprites / loaded texture are kept). New ones are auto-placed in the first free spot without overlapping.
+- **`📦 Export EDDS + .meta`** composites every placed image (scaled to its `Size`) into one atlas of `RefSize`, so you do not need to pack manually.
+  If a placed image lies outside `RefSize`, the status bar warns you — enlarge `RefSize` or drag it back inside.
+- Undo/Redo, Copy/Paste and Duplicate all work with placed images (they keep their bitmap).
 
 ### 3. Canvas Controls & Hotkeys
 | Action | Shortcut / Control |
