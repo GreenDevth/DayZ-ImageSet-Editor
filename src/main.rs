@@ -327,8 +327,40 @@ enum ResizeCorner {
     BottomRight,
 }
 
+/// ทิศทางที่กล่องใหม่จะ snap ไปเมื่อกด Duplicate (Ctrl+D)
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum DupDirection {
+    Right,
+    Left,
+    Down,
+    Up,
+}
+
+impl DupDirection {
+    fn label(self) -> &'static str {
+        match self {
+            DupDirection::Right => "→ Right",
+            DupDirection::Left => "← Left",
+            DupDirection::Down => "↓ Down",
+            DupDirection::Up => "↑ Up",
+        }
+    }
+
+    fn delta(self, step: i32) -> (i32, i32) {
+        match self {
+            DupDirection::Right => (step, 0),
+            DupDirection::Left => (-step, 0),
+            DupDirection::Down => (0, step),
+            DupDirection::Up => (0, -step),
+        }
+    }
+}
+
 struct ImagesetEditorApp {
     imageset: ImageSet,
+    // Fixed box size used by Auto-Detect (centered on each icon) and + Add Box
+    box_size_w: u32,
+    box_size_h: u32,
     selected_index: Option<usize>,
     selected_indices: HashSet<usize>, // รองรับการเลือกหลายกล่องพร้อมกัน (Multi-Selection)
     clipboard_sprites: Vec<ImageDef>, // คลิปบอร์ดสำหรับ Copy / Paste
@@ -362,10 +394,15 @@ struct ImagesetEditorApp {
     drag_resizing_index: Option<usize>,
     drag_resize_corner: Option<ResizeCorner>,
     drag_orig_box: Option<(i32, i32, u32, u32)>, // pos.x, pos.y, size.w, size.h
+    drag_resize_grab: egui::Vec2, // pointer offset from the grabbed corner (world px)
     
     snap_grid: bool,
     grid_size: i32,
     show_labels: bool, // เช็คบ็อกซ์เปิด/ปิดการแสดงชื่อไอคอนบน Canvas
+
+    // Duplicate (Ctrl+D): ทิศทางที่กล่องใหม่ snap ไป (ใช้ Box Size เป็นระยะก้าว)
+    dup_direction: DupDirection,
+    dup_use_box_size: bool, // true = ใช้ Box Size (170) เป็นระยะก้าว, false = ใช้ Snap Grid
     
     // Live code text
     code_cache: String,
@@ -377,6 +414,8 @@ impl Default for ImagesetEditorApp {
         let code = generate_imageset(&imageset);
         Self {
             imageset,
+            box_size_w: 170,
+            box_size_h: 170,
             selected_index: None,
             selected_indices: HashSet::new(),
             clipboard_sprites: Vec::new(),
@@ -401,9 +440,12 @@ impl Default for ImagesetEditorApp {
             drag_resizing_index: None,
             drag_resize_corner: None,
             drag_orig_box: None,
+            drag_resize_grab: egui::Vec2::ZERO,
             snap_grid: true,
             grid_size: 8,
             show_labels: true,
+            dup_direction: DupDirection::Right,
+            dup_use_box_size: true,
             code_cache: code,
         }
     }
@@ -511,6 +553,18 @@ impl ImagesetEditorApp {
         }
     }
 
+    /// Snap a *delta* (movement amount) to the grid. Zero stays zero, so a
+    /// plain click on a box never nudges its position when the box itself
+    /// sits off the current grid (e.g. 170px Auto-Detect boxes vs. 8px grid).
+    fn snap_delta(&self, val: f32) -> i32 {
+        if self.snap_grid && self.grid_size > 0 {
+            let gs = self.grid_size as f32;
+            ((val / gs).round() * gs) as i32
+        } else {
+            val.round() as i32
+        }
+    }
+
     // ดึงพาธเครื่องมือ edds2png (มี Embedded Binary ในตัว)
     fn get_edds2png_tool() -> Option<PathBuf> {
         let temp_dir = env::temp_dir().join("dayz_imageset_editor_tools");
@@ -608,18 +662,39 @@ impl ImagesetEditorApp {
         None
     }
 
-    // เมธอดคัดลอก (Duplicate) กล่อง Sprite ที่เลือก
+    // เมธอดคัดลอก (Duplicate) กล่อง Sprite ที่เลือก — ขยับแบบ snap ไปช่องถัดไปตามทิศทางที่กำหนด
     fn duplicate_selected_box(&mut self) {
         if let Some(idx) = self.selected_index {
             if idx < self.imageset.images.len() {
                 self.save_undo_state();
                 let orig = self.imageset.images[idx].clone();
-                let offset = if self.snap_grid && self.grid_size > 0 { self.grid_size } else { 16 };
+                // ระยะก้าว: ใช้ Box Size (เช่น 170) เพื่อไปช่องถัดไปพอดี หรือ Snap Grid
+                let step = if self.dup_use_box_size {
+                    match self.dup_direction {
+                        DupDirection::Left | DupDirection::Right => self.box_size_w.max(1) as i32,
+                        DupDirection::Up | DupDirection::Down => self.box_size_h.max(1) as i32,
+                    }
+                } else if self.snap_grid && self.grid_size > 0 {
+                    self.grid_size
+                } else {
+                    16
+                };
+                let (dx, dy) = self.dup_direction.delta(step);
+
+                // Snap ตำแหน่งใหม่เข้ากับตาราง (origin 0) เพื่อให้ไปลงช่องถัดไปเป๊ะ ๆ
+                let (mut nx, mut ny) = (orig.pos.0 + dx, orig.pos.1 + dy);
+                if self.snap_grid && self.grid_size > 0 && !self.dup_use_box_size {
+                    let gs = self.grid_size;
+                    nx = (nx as f32 / gs as f32).round() as i32 * gs;
+                    ny = (ny as f32 / gs as f32).round() as i32 * gs;
+                }
+                nx = nx.max(0);
+                ny = ny.max(0);
 
                 let new_sp = ImageDef {
                     id: format!("{}_copy", orig.id),
                     name: format!("{}_copy", orig.name),
-                    pos: (orig.pos.0 + offset, orig.pos.1 + offset),
+                    pos: (nx, ny),
                     size: orig.size,
                     flags: orig.flags,
                     group: orig.group,
@@ -631,7 +706,10 @@ impl ImagesetEditorApp {
                 self.selected_index = Some(new_idx);
                 self.selected_indices.clear();
                 self.selected_indices.insert(new_idx);
-                self.status_msg = format!("Duplicated sprite: {}", self.imageset.images.last().unwrap().name);
+                self.status_msg = format!(
+                    "Duplicated sprite: {} → ({}, {})",
+                    self.imageset.images.last().unwrap().name, nx, ny
+                );
                 self.update_code();
             }
         }
@@ -846,7 +924,55 @@ impl ImagesetEditorApp {
         }
 
         // เรียงลำดับจากบนลงล่าง (เป็นแถวๆ) และซ้ายไปขวา
-        raw_boxes.sort_by(|a, b| {
+                // Cluster nearby components (gap <= 20px) into single icon boxes.
+        // Merges icon fragments (two gloves, straps) and text labels belonging to
+        // one icon, so Auto-Detect yields one box per icon.
+        {
+            let merge_gap: i32 = 20;
+            let n = raw_boxes.len();
+            let mut parent: Vec<usize> = (0..n).collect();
+            fn uf_find(parent: &mut [usize], i: usize) -> usize {
+                let mut r = i;
+                while parent[r] != r { r = parent[r]; }
+                let mut x = i;
+                while parent[x] != r { let nx = parent[x]; parent[x] = r; x = nx; }
+                r
+            }
+            let gap = |a: &(i32, i32, i32, i32), b: &(i32, i32, i32, i32)| -> i32 {
+                let dx = 0.max(a.0 - b.2).max(b.0 - a.2);
+                let dy = 0.max(a.1 - b.3).max(b.1 - a.3);
+                dx.max(dy)
+            };
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for a in 0..n {
+                    for b in (a + 1)..n {
+                        if uf_find(&mut parent, a) == uf_find(&mut parent, b) { continue; }
+                        if gap(&raw_boxes[a], &raw_boxes[b]) <= merge_gap {
+                            let ra = uf_find(&mut parent, a);
+                            let rb = uf_find(&mut parent, b);
+                            parent[rb] = ra;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            let mut clusters: std::collections::HashMap<usize, (i32, i32, i32, i32)> = std::collections::HashMap::new();
+            for a in 0..n {
+                let r = uf_find(&mut parent, a);
+                let b = raw_boxes[a];
+                clusters.entry(r).and_modify(|c| {
+                    c.0 = c.0.min(b.0); c.1 = c.1.min(b.1);
+                    c.2 = c.2.max(b.2); c.3 = c.3.max(b.3);
+                }).or_insert(b);
+            }
+            raw_boxes = clusters.into_values()
+                .filter(|b| (b.2 - b.0 + 1) >= 24 || (b.3 - b.1 + 1) >= 24)
+                .collect();
+        }
+
+raw_boxes.sort_by(|a, b| {
             let row_a = a.1 / 16;
             let row_b = b.1 / 16;
             if row_a == row_b {
@@ -856,15 +982,85 @@ impl ImagesetEditorApp {
             }
         });
 
+        let max_w = w as i32;
+        let max_h = h as i32;
+        let fixed_w = self.box_size_w.max(1) as i32;
+        let fixed_h = self.box_size_h.max(1) as i32;
+
+        // If the detected icons sit on a regular grid whose pitch matches the
+        // requested box size, snap each box to its grid cell so the boxes tile
+        // exactly (no overlap, no gaps). Pitch is judged from the median gap
+        // between neighbouring centers; a jittered sheet still snaps cleanly.
+        {
+            let mut centers_x: Vec<i32> = raw_boxes.iter().map(|b| (b.0 + b.2) / 2).collect();
+            let mut centers_y: Vec<i32> = raw_boxes.iter().map(|b| (b.1 + b.3) / 2).collect();
+            centers_x.sort_unstable();
+            centers_y.sort_unstable();
+            let mut gaps_x: Vec<i32> = centers_x.windows(2)
+                .map(|p| p[1] - p[0])
+                .filter(|d| *d >= fixed_w / 2 && *d <= fixed_w * 2)
+                .collect();
+            let mut gaps_y: Vec<i32> = centers_y.windows(2)
+                .map(|p| p[1] - p[0])
+                .filter(|d| *d >= fixed_h / 2 && *d <= fixed_h * 2)
+                .collect();
+            gaps_x.sort_unstable();
+            gaps_y.sort_unstable();
+            let med = |v: &Vec<i32>| -> i32 {
+                if v.is_empty() { 0 } else { v[v.len() / 2] }
+            };
+            let gx = med(&gaps_x);
+            let gy = med(&gaps_y);
+            let tol_x = (fixed_w as f32 * 0.12).max(4.0) as i32;
+            let tol_y = (fixed_h as f32 * 0.12).max(4.0) as i32;
+            let x_on_grid = gx > 0 && (gx - fixed_w).abs() <= tol_x;
+            let y_on_grid = gy > 0 && (gy - fixed_h).abs() <= tol_y;
+            if x_on_grid || y_on_grid {
+                // Anchor the grid at the image origin so the sheet tiles from
+                // its top-left corner; boxes stay clamped to the image.
+                let origin_x = 0;
+                let origin_y = 0;
+                let mut snapped: Vec<(i32, i32, i32, i32)> = Vec::new();
+                for (min_x, min_y, max_x, max_y) in raw_boxes.drain(..) {
+                    let cx = (min_x + max_x) / 2;
+                    let cy = (min_y + max_y) / 2;
+                    let col = if x_on_grid {
+                        ((cx - origin_x) as f32 / fixed_w as f32).round() as i32
+                    } else { 0 };
+                    let row = if y_on_grid {
+                        ((cy - origin_y) as f32 / fixed_h as f32).round() as i32
+                    } else { 0 };
+                    let px = if x_on_grid { origin_x + col * fixed_w } else { cx - fixed_w / 2 };
+                    let py = if y_on_grid { origin_y + row * fixed_h } else { cy - fixed_h / 2 };
+                    snapped.push((px, py, px + fixed_w - 1, py + fixed_h - 1));
+                }
+                // De-duplicate cells snapped onto the same grid slot.
+                snapped.sort_unstable();
+                snapped.dedup_by(|a, b| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2);
+                raw_boxes = snapped;
+            }
+        }
+
         self.save_undo_state();
         let mut added = 0;
         for (min_x, min_y, max_x, max_y) in raw_boxes {
-            let bw = (max_x - min_x + 1) as u32;
-            let bh = (max_y - min_y + 1) as u32;
+            // Center the fixed box size on the detected icon, then clamp to the image.
+            let cx = (min_x + max_x) / 2;
+            let cy = (min_y + max_y) / 2;
+            let mut pos_x = cx - fixed_w / 2;
+            let mut pos_y = cy - fixed_h / 2;
+            let mut bw = fixed_w;
+            let mut bh = fixed_h;
+            if bw > max_w { bw = max_w; }
+            if bh > max_h { bh = max_h; }
+            if pos_x < 0 { pos_x = 0; }
+            if pos_y < 0 { pos_y = 0; }
+            if pos_x + bw > max_w { pos_x = (max_w - bw).max(0); }
+            if pos_y + bh > max_h { pos_y = (max_h - bh).max(0); }
 
-            // ข้ามกล่องที่มีอยู่แล้วในตำแหน่งใกล้เคียงกัน
+            // Skip boxes that already exist at the same position
             let already_exists = self.imageset.images.iter().any(|sp| {
-                (sp.pos.0 - min_x).abs() <= 4 && (sp.pos.1 - min_y).abs() <= 4
+                (sp.pos.0 - pos_x).abs() <= 4 && (sp.pos.1 - pos_y).abs() <= 4
             });
 
             if !already_exists {
@@ -872,8 +1068,8 @@ impl ImagesetEditorApp {
                 self.imageset.images.push(ImageDef {
                     id: format!("icon_{}", next_num),
                     name: format!("icon_{}", next_num),
-                    pos: (min_x, min_y),
-                    size: (bw, bh),
+                    pos: (pos_x, pos_y),
+                    size: (bw as u32, bh as u32),
                     flags: "0".to_string(),
                     group: None,
                     image: None,
@@ -1338,19 +1534,20 @@ impl ImagesetEditorApp {
 
 }
 
-impl eframe::App for ImagesetEditorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl ImagesetEditorApp {
+    fn ui_impl(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         // กำหนดขนาดตัวอักษรเริ่มต้นของ UI ให้ใหญ่และอ่านง่ายขึ้น
-        let mut style = (*ctx.style()).clone();
-        style.text_styles.insert(
-            egui::TextStyle::Body,
-            egui::FontId::new(14.0, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::new(13.5, egui::FontFamily::Proportional),
-        );
-        ctx.set_style(style);
+        ctx.all_styles_mut(|style| {
+            style.text_styles.insert(
+                egui::TextStyle::Body,
+                egui::FontId::new(14.0, egui::FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Button,
+                egui::FontId::new(13.5, egui::FontFamily::Proportional),
+            );
+        });
 
         // Purge texture cache ของ placed image ที่ถูกลบ/undo ออกไปแล้ว (กัน pointer ซ้ำ)
         if !self.sprite_textures.is_empty() {
@@ -1364,17 +1561,17 @@ impl eframe::App for ImagesetEditorApp {
         }
 
         // รองรับการลากไฟล์มาวางในหน้าต่างโปรแกรม (Drag & Drop Files)
-        let dropped_files = ctx.input().raw.dropped_files.clone();
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
             let mut image_paths: Vec<PathBuf> = Vec::new();
             for dropped in dropped_files {
-                if let Some(path) = dropped.path {
-                    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-                    if ext == "imageset" || ext == "txt" {
-                        self.import_imageset_from_path(ctx, &path);
-                    } else if ["edds", "png", "tga", "jpg", "jpeg", "webp", "bmp"].contains(&ext.as_str()) {
-                        image_paths.push(path);
-                    }
+                let path = dropped.path().to_path_buf();
+                if path.as_os_str().is_empty() { continue; }
+                let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                if ext == "imageset" || ext == "txt" {
+                    self.import_imageset_from_path(ctx, &path);
+                } else if ["edds", "png", "tga", "jpg", "jpeg", "webp", "bmp"].contains(&ext.as_str()) {
+                    image_paths.push(path);
                 }
             }
             // ไฟล์ภาพที่ลากเข้ามา = place ลง canvas (ย้าย/ย่อได้) ไม่ใช่แทนที่ atlas ทั้งแผ่น
@@ -1384,52 +1581,52 @@ impl eframe::App for ImagesetEditorApp {
         }
 
         // จัดการคีย์ลัดเมื่อไม่ได้โฟกัสพิมพ์ในช่องข้อความ
-        if !ctx.wants_keyboard_input() {
-            let modifiers = ctx.input().modifiers;
+        if !ctx.egui_wants_keyboard_input() {
+            let modifiers = ctx.input(|i| i.modifiers);
 
             // Undo (Ctrl+Z) & Redo (Ctrl+Y / Ctrl+Shift+Z)
-            if modifiers.ctrl && ctx.input().key_pressed(egui::Key::Z) {
+            if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                 if modifiers.shift {
                     self.redo();
                 } else {
                     self.undo();
                 }
             }
-            if modifiers.ctrl && ctx.input().key_pressed(egui::Key::Y) {
+            if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::Y)) {
                 self.redo();
             }
 
             // Select All (Ctrl+A), Duplicate (Ctrl+D), Copy (Ctrl+C), Paste (Ctrl+V)
-            if modifiers.ctrl && ctx.input().key_pressed(egui::Key::A) {
+            if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::A)) {
                 self.select_all_sprites();
             }
-            if modifiers.ctrl && ctx.input().key_pressed(egui::Key::D) {
+            if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::D)) {
                 self.duplicate_selected_box();
             }
-            if modifiers.ctrl && ctx.input().key_pressed(egui::Key::C) {
+            if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::C)) {
                 self.copy_selected_sprites();
             }
-            if modifiers.ctrl && ctx.input().key_pressed(egui::Key::V) {
+            if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::V)) {
                 self.paste_sprites();
             }
 
             // Delete (Delete / Backspace)
-            if ctx.input().key_pressed(egui::Key::Delete) || ctx.input().key_pressed(egui::Key::Backspace) {
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete)) || ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
                 self.delete_selected_box();
             }
 
             // Arrow Keys Nudge (1px ปกติ หรือตาม Grid Size เมื่อกด Shift ค้าง)
             let step = if modifiers.shift { self.grid_size.max(1) } else { 1 };
-            if ctx.input().key_pressed(egui::Key::ArrowLeft) {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
                 self.nudge_selected(-step, 0);
             }
-            if ctx.input().key_pressed(egui::Key::ArrowRight) {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                 self.nudge_selected(step, 0);
             }
-            if ctx.input().key_pressed(egui::Key::ArrowUp) {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                 self.nudge_selected(0, -step);
             }
-            if ctx.input().key_pressed(egui::Key::ArrowDown) {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                 self.nudge_selected(0, step);
             }
         }
@@ -1447,20 +1644,20 @@ impl eframe::App for ImagesetEditorApp {
         }
 
         // --- 1. Top Header Bar (Modern Dark Bar with clear action buttons) ---
-        egui::TopBottomPanel::top("top_panel")
+        egui::Panel::top("top_panel")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(20, 24, 32))
-                    .inner_margin(egui::style::Margin::symmetric(14.0, 10.0))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 56, 70)))
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
                     ui.spacing_mut().button_padding = egui::vec2(12.0, 7.0);
 
                     if let Some(ref icon_tex) = self.brand_icon {
-                        ui.image(icon_tex.id(), egui::vec2(26.0, 26.0));
+                        ui.image((icon_tex.id(), egui::vec2(26.0, 26.0)));
                     }
 
                     // --- New Project Button ---
@@ -1595,17 +1792,17 @@ impl eframe::App for ImagesetEditorApp {
             });
 
         // --- 2. Left Side Panel: ImageSet Config & Sprite List ---
-        egui::SidePanel::left("left_panel")
+        egui::Panel::left("left_panel")
             .resizable(true)
-            .default_width(310.0)
-            .width_range(260.0..=460.0)
+            .default_size(310.0)
+            .size_range(260.0..=460.0)
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(20, 24, 32))
-                    .inner_margin(egui::style::Margin::same(16.0))
+                    .inner_margin(egui::Margin::same(16))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 56, 70)))
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("1. ImageSet Properties")
                         .strong()
@@ -1710,14 +1907,14 @@ impl eframe::App for ImagesetEditorApp {
                             egui::RichText::new("+ Add Box").size(12.0).strong()
                         ).fill(egui::Color32::from_rgb(45, 55, 72));
 
-                        if ui.add(add_btn).on_hover_text("Add new Sprite box at top-left corner").clicked() {
+                        if ui.add(add_btn).on_hover_text("Add new Sprite box at top-left corner (uses Box Size)").clicked() {
                             self.save_undo_state();
                             let next_num = self.imageset.images.len() + 1;
                             self.imageset.images.push(ImageDef {
                                 id: format!("icon_{}", next_num),
                                 name: format!("icon_{}", next_num),
                                 pos: (16, 16),
-                                size: (64, 64),
+                                size: (self.box_size_w.max(1), self.box_size_h.max(1)),
                                 flags: "0".to_string(),
                                 group: None,
                                 image: None,
@@ -1735,7 +1932,7 @@ impl eframe::App for ImagesetEditorApp {
                             egui::RichText::new("🔍 Auto-Detect").size(12.0).strong()
                         ).fill(if has_tex { egui::Color32::from_rgb(13, 148, 136) } else { egui::Color32::from_rgb(30, 41, 59) });
 
-                        if ui.add_enabled(has_tex, detect_btn).on_hover_text("Scan for all icons on the image automatically (Alpha Island Detection)").clicked() {
+                        if ui.add_enabled(has_tex, detect_btn).on_hover_text("Scan for all icons on the image automatically (Alpha Island Detection). Each box uses the Box Size, centered on the icon.").clicked() {
                             self.auto_detect_all_icons();
                             changed = true;
                         }
@@ -1743,6 +1940,40 @@ impl eframe::App for ImagesetEditorApp {
                 });
                 ui.add_space(6.0);
 
+                // กำหนดขนาดกล่อง sprite (ใช้โดย Auto-Detect และ + Add Box)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Box Size:")
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(148, 163, 184))
+                    );
+                    let mut bw_str = self.box_size_w.to_string();
+                    if ui.add(
+                        egui::TextEdit::singleline(&mut bw_str)
+                            .desired_width(48.0)
+                            .margin(egui::vec2(4.0, 3.0))
+                    ).changed() {
+                        if let Ok(v) = bw_str.parse::<u32>() { self.box_size_w = v.max(1); }
+                    }
+                    ui.label(
+                        egui::RichText::new("x")
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(148, 163, 184))
+                    );
+                    let mut bh_str = self.box_size_h.to_string();
+                    if ui.add(
+                        egui::TextEdit::singleline(&mut bh_str)
+                            .desired_width(48.0)
+                            .margin(egui::vec2(4.0, 3.0))
+                    ).changed() {
+                        if let Ok(v) = bh_str.parse::<u32>() { self.box_size_h = v.max(1); }
+                    }
+                    ui.label(
+                        egui::RichText::new("px")
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(148, 163, 184))
+                    );
+                });
                 // ช่องค้นหา Sprite (Search / Filter Box)
                 ui.horizontal(|ui| {
                     let is_search_empty = self.search_query.is_empty();
@@ -1795,9 +2026,12 @@ impl eframe::App for ImagesetEditorApp {
 
                         let mut del_clicked = false;
                         let mut jump_clicked = false;
-                        let item_frame = egui::Frame::none()
+                        // left edge of the right-aligned button column; the card-wide
+                        // click target stops before it so it never covers the buttons
+                        let mut buttons_left = f32::INFINITY;
+                        let item_frame = egui::Frame::NONE
                             .fill(bg_color)
-                            .inner_margin(egui::style::Margin::symmetric(12.0, 10.0))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
                             .stroke(egui::Stroke::new(1.0_f32, if is_sel { egui::Color32::from_rgb(245, 158, 11) } else { egui::Color32::from_rgb(40, 48, 60) }));
 
                         let frame_resp = item_frame.show(ui, |ui| {
@@ -1815,21 +2049,29 @@ impl eframe::App for ImagesetEditorApp {
                                     let del_btn = egui::Button::new(
                                         egui::RichText::new("✕").size(13.0).color(egui::Color32::from_rgb(248, 113, 113))
                                     );
-                                    if ui.add(del_btn).on_hover_text("Delete this sprite box").clicked() {
+                                    let del_resp = ui.add(del_btn).on_hover_text("Delete this sprite box");
+                                    buttons_left = buttons_left.min(del_resp.rect.left());
+                                    if del_resp.clicked() {
                                         del_clicked = true;
                                     }
 
                                     let focus_btn = egui::Button::new(
                                         egui::RichText::new("🎯").size(12.5)
                                     );
-                                    if ui.add(focus_btn).on_hover_text("Focus Canvas on this box").clicked() {
+                                    let focus_resp = ui.add(focus_btn).on_hover_text("Focus Canvas on this box");
+                                    buttons_left = buttons_left.min(focus_resp.rect.left());
+                                    if focus_resp.clicked() {
                                         jump_clicked = true;
                                     }
                                 });
                             });
                         });
 
-                        let card_interact = ui.interact(frame_resp.response.rect, egui::Id::new(("sprite_card", idx)), egui::Sense::click());
+                        let mut card_rect = frame_resp.response.rect;
+                        if buttons_left.is_finite() {
+                            card_rect.max.x = buttons_left.min(card_rect.max.x);
+                        }
+                        let card_interact = ui.interact(card_rect, egui::Id::new(("sprite_card", idx)), egui::Sense::click());
                         if del_clicked {
                             to_delete = Some(idx);
                         } else if jump_clicked || card_interact.double_clicked() {
@@ -1839,7 +2081,7 @@ impl eframe::App for ImagesetEditorApp {
                             focus_clicked = Some(idx);
                         } else if card_interact.clicked() {
                             // คลิกการ์ด: รองรับ Ctrl/Shift สำหรับ Multi-selection
-                            let modifiers = ctx.input().modifiers;
+                            let modifiers = ctx.input(|i| i.modifiers);
                             if modifiers.ctrl || modifiers.shift {
                                 if self.selected_indices.contains(&idx) {
                                     self.selected_indices.remove(&idx);
@@ -1880,17 +2122,17 @@ impl eframe::App for ImagesetEditorApp {
             });
 
         // --- 3. Right Side Panel: Inspector & Generated Code ---
-        egui::SidePanel::right("right_panel")
+        egui::Panel::right("right_panel")
             .resizable(true)
-            .default_width(330.0)
-            .width_range(280.0..=520.0)
+            .default_size(330.0)
+            .size_range(280.0..=520.0)
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(20, 24, 32))
-                    .inner_margin(egui::style::Margin::same(16.0))
+                    .inner_margin(egui::Margin::same(16))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 56, 70)))
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("3. Sprite Inspector")
                         .strong()
@@ -2050,6 +2292,30 @@ impl eframe::App for ImagesetEditorApp {
                         }
 
                         ui.add_space(8.0);
+                        // ทิศทาง + ระยะก้าวของ Duplicate (Ctrl+D)
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Dup. Direction:").size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
+                            for dir in [DupDirection::Right, DupDirection::Left, DupDirection::Down, DupDirection::Up] {
+                                let sel = self.dup_direction == dir;
+                                let b = egui::Button::new(
+                                    egui::RichText::new(dir.label()).size(11.5).strong()
+                                ).fill(if sel { egui::Color32::from_rgb(37, 99, 235) } else { egui::Color32::from_rgb(28, 34, 44) });
+                                if ui.add(b).on_hover_text("Direction the duplicated box snaps to").clicked() {
+                                    self.dup_direction = dir;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.dup_use_box_size, egui::RichText::new("Step = Box Size").size(12.0))
+                                .on_hover_text("On: step by Box Size (e.g. 170 px = next cell). Off: step by Snap Grid px.");
+                            if self.dup_use_box_size {
+                                ui.label(egui::RichText::new(format!("({}×{})", self.box_size_w, self.box_size_h)).size(11.5).color(egui::Color32::from_rgb(139, 148, 158)));
+                            } else {
+                                ui.label(egui::RichText::new(format!("({} px grid)", self.grid_size)).size(11.5).color(egui::Color32::from_rgb(139, 148, 158)));
+                            }
+                        });
+
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().button_padding = egui::vec2(12.0, 7.0);
 
@@ -2058,7 +2324,7 @@ impl eframe::App for ImagesetEditorApp {
                                 egui::RichText::new("📋 Duplicate (Ctrl+D)").size(12.5).strong()
                             ).fill(egui::Color32::from_rgb(37, 99, 235));
 
-                            if ui.add(dup_btn).on_hover_text("Duplicate this box with its size and properties to the next position").clicked() {
+                            if ui.add(dup_btn).on_hover_text("Duplicate this box and snap to the next cell in the chosen direction").clicked() {
                                 action_duplicate = true;
                             }
 
@@ -2073,9 +2339,9 @@ impl eframe::App for ImagesetEditorApp {
                         });
                     }
                 } else {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(16, 20, 26))
-                        .inner_margin(egui::style::Margin::same(14.0))
+                        .inner_margin(egui::Margin::same(14))
                         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(34, 42, 54)))
                         .show(ui, |ui| {
                             ui.label(
@@ -2087,7 +2353,7 @@ impl eframe::App for ImagesetEditorApp {
                 }
 
                 if let Some(snippet) = action_copy_enforce {
-                    ui.output().copied_text = snippet.clone();
+                    ui.ctx().copy_text(snippet.clone());
                     self.status_msg = format!("Copied Enforce snippet: {}", snippet);
                 }
                 if action_auto_trim {
@@ -2119,7 +2385,7 @@ impl eframe::App for ImagesetEditorApp {
                         ).fill(egui::Color32::from_rgb(45, 55, 72));
 
                         if ui.add(copy_btn).clicked() {
-                            ui.output().copied_text = self.code_cache.clone();
+                            ui.ctx().copy_text(self.code_cache.clone());
                             self.status_msg = "Copied imageset code to clipboard!".to_string();
                         }
                     });
@@ -2127,11 +2393,11 @@ impl eframe::App for ImagesetEditorApp {
                 ui.add_space(8.0);
 
                 // Nicely Padded & Bordered Code Preview Box
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(13, 17, 23))
-                    .inner_margin(egui::style::Margin::same(12.0))
+                    .inner_margin(egui::Margin::same(12))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 50, 65)))
-                    .rounding(egui::Rounding::same(6.0))
+                    .corner_radius(egui::CornerRadius::same(6))
                     .show(ui, |ui| {
                         egui::ScrollArea::both()
                             .auto_shrink([false, false])
@@ -2140,7 +2406,7 @@ impl eframe::App for ImagesetEditorApp {
                                     egui::TextEdit::multiline(&mut self.code_cache)
                                         .font(egui::TextStyle::Monospace)
                                         .text_color(egui::Color32::from_rgb(140, 205, 255))
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(22),
                                 );
@@ -2154,12 +2420,12 @@ impl eframe::App for ImagesetEditorApp {
 
         // --- 4. Center Stage: Interactive Visual Canvas ---
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(11, 14, 18)))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(11, 14, 18)))
+            .show(ui, |ui| {
                 // Secondary Toolbar directly above canvas
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(18, 22, 28))
-                    .inner_margin(egui::style::Margin::symmetric(14.0, 10.0))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 46, 58)))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -2255,7 +2521,7 @@ impl eframe::App for ImagesetEditorApp {
                 let canvas_origin = response.rect.min + self.pan;
 
                 // Zoom with Scroll Wheel
-                let scroll_delta = ctx.input().scroll_delta.y;
+                let scroll_delta = ctx.input(|i| i.smooth_scroll_delta.y);
                 if scroll_delta != 0.0 && response.hovered() {
                     let zoom_factor = if scroll_delta > 0.0 { 1.15_f32 } else { 0.85_f32 };
                     self.zoom = (self.zoom * zoom_factor).clamp(0.1_f32, 8.0_f32);
@@ -2372,7 +2638,7 @@ impl eframe::App for ImagesetEditorApp {
                 }
 
                 // Atlas Border
-                painter.rect_stroke(atlas_rect, 0.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(56, 139, 253)));
+                painter.rect_stroke(atlas_rect, 0.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(56, 139, 253)), egui::StrokeKind::Inside);
                 painter.text(
                     atlas_rect.min + egui::vec2(6.0, -16.0),
                     egui::Align2::LEFT_BOTTOM,
@@ -2382,9 +2648,12 @@ impl eframe::App for ImagesetEditorApp {
                 );
 
                 // --- 4. Interactive Handling: Hit-Testing, Dragging, Resizing, Freehand Drawing ---
-                let mouse_pos = ctx.input().pointer.hover_pos();
-                let is_mouse_down = ctx.input().pointer.primary_down();
-                let mouse_clicked = ctx.input().pointer.primary_clicked();
+                let mouse_pos = ctx.input(|i| i.pointer.hover_pos());
+                let is_mouse_down = ctx.input(|i| i.pointer.primary_down());
+                // NOTE: egui 0.38 renamed the old `primary_clicked` (true on press) semantics:
+                // `primary_clicked()` now fires only on a release near the press point.
+                // Canvas gestures start on press, so use `primary_pressed()`.
+                let mouse_clicked = ctx.input(|i| i.pointer.primary_pressed());
 
                 let handle_size = (8.0 * current_zoom).clamp(8.0, 14.0);
 
@@ -2417,6 +2686,13 @@ impl eframe::App for ImagesetEditorApp {
                                         self.drag_resizing_index = Some(sel_idx);
                                         self.drag_resize_corner = Some(corner);
                                         self.drag_orig_box = Some((sp_x, sp_y, sp_w, sp_h));
+                                        let (corner_x, corner_y) = match corner {
+                                            ResizeCorner::TopLeft => (sp_x as f32, sp_y as f32),
+                                            ResizeCorner::TopRight => ((sp_x + sp_w as i32) as f32, sp_y as f32),
+                                            ResizeCorner::BottomLeft => (sp_x as f32, (sp_y + sp_h as i32) as f32),
+                                            ResizeCorner::BottomRight => ((sp_x + sp_w as i32) as f32, (sp_y + sp_h as i32) as f32),
+                                        };
+                                        self.drag_resize_grab = egui::vec2(wx - corner_x, wy - corner_y);
                                         clicked_something = true;
                                         break;
                                     }
@@ -2440,7 +2716,7 @@ impl eframe::App for ImagesetEditorApp {
                             }
 
                             if let Some((idx, bx, by)) = hit_idx {
-                                let modifiers = ctx.input().modifiers;
+                                let modifiers = ctx.input(|i| i.modifiers);
                                 if modifiers.ctrl || modifiers.shift {
                                     if self.selected_indices.contains(&idx) {
                                         self.selected_indices.remove(&idx);
@@ -2495,8 +2771,21 @@ impl eframe::App for ImagesetEditorApp {
                             self.drag_resize_corner,
                             self.drag_orig_box,
                         ) {
-                            let cur_x = self.snap(wx) as i32;
-                            let cur_y = self.snap(wy) as i32;
+                            // Delta from the grabbed corner, snapped. Using a delta (not an
+                            // absolute snapped coordinate) keeps a plain click on the handle
+                            // from resizing the box when the corner is not on the grid.
+                            let corner_x0 = match corner {
+                                ResizeCorner::TopLeft | ResizeCorner::BottomLeft => ox as f32,
+                                _ => (ox + ow as i32) as f32,
+                            };
+                            let corner_y0 = match corner {
+                                ResizeCorner::TopLeft | ResizeCorner::TopRight => oy as f32,
+                                _ => (oy + oh as i32) as f32,
+                            };
+                            let ddx = self.snap_delta(wx - self.drag_resize_grab.x - corner_x0);
+                            let ddy = self.snap_delta(wy - self.drag_resize_grab.y - corner_y0);
+                            let cur_x = (corner_x0 as i32) + ddx;
+                            let cur_y = (corner_y0 as i32) + ddy;
                             if r_idx < self.imageset.images.len() {
                                 let sp = &mut self.imageset.images[r_idx];
 
@@ -2534,11 +2823,11 @@ impl eframe::App for ImagesetEditorApp {
                         }
                         // 2. Moving Box (รองรับทั้งกล่องเดี่ยวและ Multi-selection พร้อมกัน)
                         else if let Some(m_idx) = self.drag_moving_index {
-                            let target_x = self.snap(wx - self.drag_moving_offset.x) as i32;
-                            let target_y = self.snap(wy - self.drag_moving_offset.y) as i32;
+                            // Snap only the *delta* so a click (delta 0) leaves the box where it
+                            // is, even when the box position is not a multiple of the grid size.
                             if let Some(&(_, orig_primary)) = self.drag_moving_orig_positions.iter().find(|&&(i, _)| i == m_idx) {
-                                let dx = target_x - orig_primary.0;
-                                let dy = target_y - orig_primary.1;
+                                let dx = self.snap_delta(wx - self.drag_moving_offset.x - orig_primary.0 as f32);
+                                let dy = self.snap_delta(wy - self.drag_moving_offset.y - orig_primary.1 as f32);
                                 for &(i, orig_pos) in &self.drag_moving_orig_positions {
                                     if i < self.imageset.images.len() {
                                         self.imageset.images[i].pos = ((orig_pos.0 + dx).max(0), (orig_pos.1 + dy).max(0));
@@ -2546,8 +2835,11 @@ impl eframe::App for ImagesetEditorApp {
                                 }
                                 self.update_code();
                             } else if m_idx < self.imageset.images.len() {
+                                let orig = self.imageset.images[m_idx].pos;
+                                let dx = self.snap_delta(wx - self.drag_moving_offset.x - orig.0 as f32);
+                                let dy = self.snap_delta(wy - self.drag_moving_offset.y - orig.1 as f32);
                                 let sp = &mut self.imageset.images[m_idx];
-                                sp.pos = (target_x.max(0), target_y.max(0));
+                                sp.pos = ((orig.0 + dx).max(0), (orig.1 + dy).max(0));
                                 self.update_code();
                             }
                         }
@@ -2574,6 +2866,7 @@ impl eframe::App for ImagesetEditorApp {
                                     preview_rect,
                                     2.0,
                                     egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(245, 158, 11)),
+                                    egui::StrokeKind::Inside,
                                 );
 
                                 // Size tooltip while dragging
@@ -2662,7 +2955,7 @@ impl eframe::App for ImagesetEditorApp {
                     };
 
                     painter.rect_filled(rect, 2.0, fill_color);
-                    painter.rect_stroke(rect, 2.0, egui::Stroke::new(if is_sel { 2.0_f32 } else { 1.2_f32 }, stroke_color));
+                    painter.rect_stroke(rect, 2.0, egui::Stroke::new(if is_sel { 2.0_f32 } else { 1.2_f32 }, stroke_color), egui::StrokeKind::Inside);
 
                     // Sprite Name Label Tag (แสดงเมื่อเปิด Checkbox หรือเมื่อกล่องนั้นถูกเลือกอยู่)
                     if self.show_labels || is_sel {
@@ -2692,11 +2985,17 @@ impl eframe::App for ImagesetEditorApp {
                         for pt in corner_points {
                             let h_rect = egui::Rect::from_center_size(pt, egui::vec2(handle_size, handle_size));
                             painter.rect_filled(h_rect, 1.0, handle_fill);
-                            painter.rect_stroke(h_rect, 1.0, handle_stroke);
+                            painter.rect_stroke(h_rect, 1.0, handle_stroke, egui::StrokeKind::Inside);
                         }
                     }
                 }
             });
+    }
+}
+
+impl eframe::App for ImagesetEditorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_impl(ui);
     }
 }
 
@@ -2766,25 +3065,30 @@ fn main() {
     if let Ok(img) = image::load_from_memory(include_bytes!("../app_icon.png")) {
         let rgba = img.to_rgba8();
         let (width, height) = (rgba.width(), rgba.height());
-        icon_data = Some(eframe::IconData {
+        icon_data = Some(egui::IconData {
             rgba: rgba.into_raw(),
             width,
             height,
         });
     }
 
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size([1920.0, 1080.0])
+        .with_min_inner_size([1200.0, 720.0])
+        .with_maximized(false);
+    if let Some(icon) = icon_data {
+        vp = vp.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        initial_window_size: Some(egui::vec2(1920.0, 1080.0)),
-        min_window_size: Some(egui::vec2(1200.0, 720.0)),
-        maximized: false,
-        icon_data,
+        viewport: vp,
         ..Default::default()
     };
 
     let _ = eframe::run_native(
         "ImageSet Editor",
         native_options,
-        Box::new(|_cc| Box::new(ImagesetEditorApp::default())),
+        Box::new(|_cc| Ok(Box::new(ImagesetEditorApp::default()))),
     );
 }
 
@@ -2860,5 +3164,265 @@ mod tests {
         // same pixels but a different Arc allocation -> treated as different (ptr compare)
         let other = sprite("a", (0, 0), (4, 4), base);
         assert_ne!(sp, other);
+    }
+
+    /// Drives the real UI headlessly: runs passes with synthetic pointer input.
+    struct UiHarness {
+        ctx: egui::Context,
+        app: ImagesetEditorApp,
+        time: f64,
+        pointer: Option<egui::Pos2>,
+    }
+
+    impl UiHarness {
+        fn new(app: ImagesetEditorApp) -> Self {
+            Self { ctx: egui::Context::default(), app, time: 0.0, pointer: None }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            if let Some(p) = self.pointer {
+                input.events.insert(
+                    0,
+                    egui::Event::PointerMoved(p),
+                );
+            }
+            let app = &mut self.app;
+            let _ = self.ctx.run_ui(input, |ui| app.ui_impl(ui));
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..4 {
+                let p = self.pointer;
+                self.frame(p.map(|_| vec![]).unwrap_or_default());
+            }
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
+            self.pointer = Some(pos);
+            self.frame(vec![]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(vec![]);
+        }
+
+        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+            self.pointer = Some(from);
+            self.frame(vec![]);
+            self.frame(vec![]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let steps = 4;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let p = from + (to - from) * t;
+                self.pointer = Some(p);
+                self.frame(vec![]);
+            }
+            self.frame(vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn clicking_delete_button_in_sprite_list_removes_sprite() {
+        let mut app = ImagesetEditorApp::default();
+        app.imageset.ref_size = (1536, 1024);
+        app.imageset.images = vec![
+            sprite("a", (0, 0), (170, 170), make_img(4, 4, [255, 0, 0, 255])),
+            sprite("b", (170, 0), (170, 170), make_img(4, 4, [0, 255, 0, 255])),
+        ];
+        let mut h = UiHarness::new(app);
+        h.settle();
+
+        // Sweep the left panel for the delete button of the second card: click each
+        // candidate point and stop as soon as a sprite disappears.
+        let mut found = None;
+        'sweep: for y in (300..520).step_by(4) {
+            for x in (12..300).step_by(4) {
+                let pos = egui::pos2(x as f32, y as f32);
+                let before = h.app.imageset.images.len();
+                h.click_at(pos);
+                let after = h.app.imageset.images.len();
+                if after == before - 1 {
+                    found = Some(pos);
+                    break 'sweep;
+                }
+            }
+        }
+        assert!(
+            found.is_some(),
+            "clicking the delete button in the sprite list never removed a sprite (hit-test blocked)"
+        );
+    }
+
+    #[test]
+    fn dragging_on_canvas_creates_a_new_box() {
+        let mut app = ImagesetEditorApp::default();
+        app.imageset.ref_size = (1536, 1024);
+        app.loaded_rgba_image = Some(make_img(64, 64, [255, 255, 255, 255]));
+        let mut h = UiHarness::new(app);
+        h.settle();
+
+        let start = egui::pos2(700.0, 400.0);
+        let end = egui::pos2(800.0, 500.0);
+        h.pointer = Some(start);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        h.pointer = Some(end);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        h.frame(vec![]);
+        h.frame(vec![]);
+
+        assert_eq!(
+            h.app.imageset.images.len(),
+            1,
+            "drag on the canvas should draw a new sprite box"
+        );
+    }
+
+    #[test]
+    fn duplicate_snaps_to_next_cell_in_chosen_direction() {
+        let mut app = ImagesetEditorApp::default();
+        app.imageset.images = vec![sprite("a", (170, 340), (170, 170), make_img(4, 4, [255, 0, 0, 255]))];
+        app.selected_index = Some(0);
+
+        app.dup_direction = DupDirection::Right;
+        app.duplicate_selected_box();
+        assert_eq!(app.imageset.images.last().unwrap().pos, (340, 340));
+
+        app.selected_index = Some(0);
+        app.dup_direction = DupDirection::Left;
+        app.duplicate_selected_box();
+        assert_eq!(app.imageset.images.last().unwrap().pos, (0, 340));
+
+        app.selected_index = Some(0);
+        app.dup_direction = DupDirection::Down;
+        app.duplicate_selected_box();
+        assert_eq!(app.imageset.images.last().unwrap().pos, (170, 510));
+
+        app.selected_index = Some(0);
+        app.dup_direction = DupDirection::Up;
+        app.duplicate_selected_box();
+        assert_eq!(app.imageset.images.last().unwrap().pos, (170, 170));
+    }
+
+    #[test]
+    fn dragging_a_selected_box_on_canvas_moves_it() {
+        let mut app = ImagesetEditorApp::default();
+        app.imageset.ref_size = (1536, 1024);
+        app.imageset.images = vec![sprite("a", (0, 0), (170, 170), make_img(4, 4, [255, 0, 0, 255]))];
+        app.selected_index = Some(0);
+        app.selected_indices.insert(0);
+        let mut h = UiHarness::new(app);
+        h.settle();
+
+        // box (0,0)-(170,170) drawn at canvas_origin + pos*zoom (zoom 0.65, pan 60,60)
+        let before = h.app.imageset.images[0].pos;
+        h.drag(egui::pos2(400.0, 220.0), egui::pos2(460.0, 220.0));
+        let after = h.app.imageset.images[0].pos;
+        assert!(
+            after.0 > before.0 + 40,
+            "dragging a box on the canvas should move it (before={:?} after={:?})",
+            before,
+            after
+        );
+        assert_eq!(after.1, before.1);
+    }
+
+    #[test]
+    fn plain_click_on_a_170_box_does_not_move_it() {
+        // Regression: boxes at 170px spacing (not a multiple of the 8px snap grid)
+        // used to jump to 168/344 the moment they were clicked, because the move
+        // recomputed an absolute snapped position instead of a snapped delta.
+        let mut app = ImagesetEditorApp::default();
+        app.imageset.ref_size = (1536, 1024);
+        app.imageset.images = vec![sprite("a", (170, 170), (170, 170), make_img(4, 4, [255, 0, 0, 255]))];
+        app.selected_index = Some(0);
+        app.selected_indices.insert(0);
+        let mut h = UiHarness::new(app);
+        h.settle();
+
+        // click somewhere inside the box: box (170,170)-(340,340) is drawn at
+        // origin (310+60, 110+60) + pos*0.65 => x 480.5..591, y 280.5..391
+        h.click_at(egui::pos2(520.0, 330.0));
+        assert_eq!(h.app.imageset.images[0].pos, (170, 170), "click must not move the box");
+
+        // clicking the bottom-right corner handle must not resize it either
+        let corner = egui::pos2(
+            310.0 + 60.0 + 340.0 * 0.65,
+            110.0 + 60.0 + 340.0 * 0.65,
+        );
+        h.click_at(corner);
+        assert_eq!(
+            h.app.imageset.images[0].size,
+            (170, 170),
+            "click on handle must not resize the box"
+        );
+    }
+
+    #[test]
+    fn dragging_corner_handle_resizes_selected_box() {
+        let mut app = ImagesetEditorApp::default();
+        app.imageset.ref_size = (1536, 1024);
+        app.imageset.images = vec![sprite("a", (0, 0), (170, 170), make_img(4, 4, [255, 0, 0, 255]))];
+        app.selected_index = Some(0);
+        app.selected_indices.insert(0);
+        let mut h = UiHarness::new(app);
+        h.settle();
+
+        // bottom-right corner in screen space: origin (310+60, 110+60) + 170*0.65
+        let corner = egui::pos2(310.0 + 60.0 + 170.0 * 0.65, 110.0 + 60.0 + 170.0 * 0.65);
+        let target = corner + egui::vec2(45.0, 0.0);
+        let before = h.app.imageset.images[0].size;
+        h.drag(corner, target);
+        let after = h.app.imageset.images[0].size;
+        assert!(
+            after.0 > before.0 + 30 && (after.1 as i32 - before.1 as i32).abs() <= 8,
+            "dragging the bottom-right handle should widen the box (before={:?} after={:?})",
+            before,
+            after
+        );
     }
 }
